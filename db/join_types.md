@@ -189,3 +189,43 @@ LEFT JOIN LATERAL (
   по ключам индекса) - лучше нормализовать данные заранее.
 - `EXISTS` чаще лучше, чем `JOIN` + `DISTINCT` для фильтрации.
 - Проверять план. `EXPLAIN (ANALYZE, BUFFERS)` и сравнение альтернатив.
+
+## Ускорение JOIN в больших таблицах
+
+1. Индексы по ключам соединения. Без индекса - каждый `JOIN` превращается в
+   полный перебор.
+
+```sql
+CREATE INDEX idx_user_id ON orders(user_id);
+```
+
+2. Ограничение объём данных до `JOIN`.
+
+```sql
+SELECT *
+FROM orders o
+    JOIN users u
+        ON o.user_id = u.id WHERE u.country = 'DE';
+```
+
+Но эффективнее
+
+```sql
+WITH german_users AS (
+    SELECT id
+    FROM users
+    WHERE country = 'DE'
+)
+SELECT *
+FROM orders o
+    JOIN german_users g
+        ON o.user_id = g.id;
+```
+
+3. Учитывай тип `JOIN`. `INNER JOIN` обычно быстрее `OUTER JOIN`, особенно при
+   наличии `NOT NULL`. Иногда `EXISTS` работает быстрее, чем `LEFT JOIN`.
+
+4. Стоит следить за типами данных JOIN по полям с разными типами - неэффективный
+   cast + тормоза (например, int и varchar).
+
+5. Проверять план. `EXPLAIN ANALYZE`.
