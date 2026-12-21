@@ -5,11 +5,30 @@
 2. Порядок колонок: равенство → IN → диапазон → сортировка. Это правило работает
    в 90% случаев.
 3. Частичный индекс — когда есть «горячее» подмножество (2%, 0.5%), и условие
-   иммутабельное.
+   иммутабельное (не зависит от времени)
 4. INCLUDE — когда нужен Index Only Scan, но колонки не являются ключевыми.
 5. Функциональный + составной комбинируются: (lower(email), created_at DESC).
 6. Аналитика (Q5) — не всегда индекс; иногда материализованное представление или
    партиционирование.
+
+### Notes
+
+#### Когда Index Only Scan не сработает
+
+Если visibility map показывает, что страницы не all-visible (были UPDATE/DELETE
+без VACUUM), PostgreSQL всё равно сходит в heap проверить видимость. Тогда Heap
+Fetches > 0, и выигрыш от INCLUDE частично теряется. Регулярный VACUUM (или
+autovacuum) поддерживает visibility map в порядке.
+
+#### GIN — это «движок», а не готовое решение.
+
+Для каждого типа данных нужен свой операторный класс:
+
+- gin_trgm_ops для подстрок;
+- jsonb_ops для JSON;
+- tsvector_ops для полнотекстового поиска.
+
+Без указания операторного класса GIN по тексту бесполезен для LIKE '%...%'.
 
 ## Examples
 
@@ -50,10 +69,16 @@ ORDER BY created_at DESC
 LIMIT 20;
 ```
 
+Решение:
+
+B-Tree
+
 ```sql
 CREATE INDEX idx_orders_user_created
 ON orders (user_id, created_at DESC);
 ```
+
+Объяснение:
 
 Тогда PostgreSQL:
 
@@ -64,6 +89,26 @@ ON orders (user_id, created_at DESC);
 Это особенно важно, если у пользователя не 100, а 10 000 заказов (у некоторых
 «тяжёлых» пользователей). Тогда Sort 10 000 строк — уже заметная стоимость, а
 составной индекс даёт LIMIT 20 почти мгновенно.
+
+#### Заказы пользователя с фильтром по статусу, последние 20
+
+```sql
+SELECT id, total, created_at
+FROM orders
+WHERE user_id = $1
+  AND status = 'paid'
+ORDER BY created_at DESC
+LIMIT 20;
+```
+
+Решение:
+
+B-Tree
+
+```sql
+CREATE INDEX idx_orders_user_status_created
+ON orders (user_id, status, created_at DESC);
+```
 
 #### «Зависшие» заказы, созданные за последние сутки
 
@@ -78,11 +123,17 @@ WHERE status = 'pending'
 ORDER BY created_at;
 ```
 
+Решение:
+
+B-Tree
+
 ```sql
 CREATE INDEX idx_orders_pending_created
 ON orders (created_at)
 WHERE status = 'pending';
 ```
+
+Объяснение:
 
 Тогда PostgreSQL:
 
@@ -94,6 +145,64 @@ WHERE status = 'pending';
 
 Размер индекса: ~1 млн строк вместо 50 млн. Это в 50 раз меньше, чем полный
 индекс по (status, created_at).
+
+#### Отчёт по крупным заказам: total > 100000, последние 50:
+
+```sql
+SELECT id, user_id, total, created_at
+FROM orders
+WHERE total > 100000
+ORDER BY created_at DESC
+LIMIT 50;
+```
+
+Решение:
+
+B-Tree
+
+```sql
+CREATE INDEX idx_orders_large_total_created
+ON orders(created_at)
+INCLUDE (id, user_id, total)
+WHERE total > 100000;
+```
+
+Объяснение:
+
+- `total > 100000` — примерно 0.5% строк (250 тыс. из 50 млн). Частичный индекс
+  содержит только их.
+- `created_at DESC` — ключ индекса, поэтому `ORDER BY created_at DESC LIMIT 50`
+  не требует Sort.
+- INCLUDE (id, user_id, total) — все колонки, которые нужны в SELECT, есть в
+  индексе. PostgreSQL может сделать Index Only Scan, не обращаясь к heap.
+- Условие WHERE total > 100000 в индексе — иммутабельное (не зависит от
+  времени), поэтому допустимо.
+
+#### Аналитика: сумма по статусам за последний месяц
+
+```sql
+SELECT status, count(*), sum(total)
+FROM orders
+WHERE created_at >= date_trunc('month', now())
+GROUP BY status;
+```
+
+Решение:
+
+индекс не нужен.
+
+Объяснение:
+
+- Выбирается ~1.4 млн строк (месяц из 3 лет, ~2.8% таблицы).
+- Нужны колонки `status, total, created_at` — все три. Индекс по `created_at`
+  потребует `Heap Fetch` для 1.4 млн строк, что дороже `Seq Scan`.
+- `GROUP BY status` требует агрегации — индекс не поможет.
+- Даже покрывающий индекс `(created_at) INCLUDE (status, total)` был бы огромным
+  (50 млн строк) ради одного отчёта в месяц — неоправданно.
+
+Что делать вместо индекса: если отчёт критичен, рассмотреть материализованное
+представление (обновляется раз в час) или партиционирование по `created_at`
+(тогда сканируется только партиция текущего месяца).
 
 ### Users
 
@@ -119,13 +228,16 @@ FROM users
 WHERE lower(email) = lower($1);
 ```
 
+Решение:
+
 ```sql
 CREATE UNIQUE INDEX idx_users_email_lower
 ON users (lower(email));
 ```
 
-PostgreSQL видит, что выражение в запросе совпадает с выражением индекса, и
-использует его. Это классический паттерн для регистронезависимого поиска.
+Объяснение: PostgreSQL видит, что выражение в запросе совпадает с выражением
+индекса, и использует его. Это классический паттерн для регистронезависимого
+поиска.
 
 #### Список активных пользователей с пагинацией
 
